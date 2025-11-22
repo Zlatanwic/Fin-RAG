@@ -1,0 +1,33 @@
+# === 1. 基础数据处理 ===
+pandas>=2.1.0
+numpy>=1.26.0
+tqdm
+openpyxl
+scikit-learn
+
+# === 2. 文档解析 (保持轻量) ===
+pdfplumber>=0.10.3
+python-docx
+python-pptx
+
+# === 3. AI 模型核心 (GPU版) ===
+# 注意：云平台通常预装了 Torch，如果没有，pip 会自动安装带 CUDA 的最新版
+torch>=2.1.0
+torchvision
+transformers>=4.37.2
+accelerate>=0.27.0
+
+# === 4. 检索与重排序 ===
+# 核心库：支持 BGE-M3 和 Reranker
+FlagEmbedding>=1.2.0
+sentence-transformers>=2.3.1
+
+# 向量检索：云端Linux推荐用 GPU 版 Faiss
+faiss-gpu>=1.7.2
+
+# 稀疏检索 & 分词
+rank_bm25
+jieba
+
+# === 5. 下载加速 ===
+modelscope

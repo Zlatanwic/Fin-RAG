@@ -1,266 +1,440 @@
 import os
 import json
 import re
+import io
+import logging
+import numpy as np
+import pandas as pd
 from pathlib import Path
 from tqdm import tqdm
-import pandas as pd
+from concurrent.futures import ProcessPoolExecutor
+from copy import deepcopy
 
-# 引入专用解析库，比 unstructured 更快更可控
+# ================= 依赖库检查 =================
 try:
     import pdfplumber
     import docx
     from pptx import Presentation
+    # OCR 库
+    from paddleocr import PaddleOCR
+    from PIL import Image
 except ImportError as e:
-    print(f"缺少依赖库: {e}。请运行: pip install pdfplumber python-docx python-pptx pandas openpyxl")
+    print(f"❌ 缺少依赖库: {e}")
+    print("请运行: pip install pdfplumber python-docx python-pptx pandas openpyxl paddlepaddle paddleocr")
     exit(1)
 
-# 配置参数
-DATA_DIR = Path("data")
-OUTPUT_FILE = Path("chunks.jsonl")
-CHUNK_SIZE = 600  # 稍微减小，给重叠留空间
-OVERLAP = 150     # 增加重叠，防止关键信息被切断
+# ================= 配置参数 =================
+DATA_DIR = Path("data")            # 数据文件夹
+OUTPUT_FILE = Path("chunks.jsonl") # 输出文件
+CHUNK_SIZE = 600                   # 块大小
+OVERLAP = 150                      # 重叠大小
+MAX_WORKERS = 4                    # 进程数（建议设置为 CPU 核数 - 1）
+OCR_ENABLE = True                  # 是否开启 OCR (建议开启)
+
+# 设置日志
+logging.getLogger("ppocr").setLevel(logging.ERROR)
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
+# ================= 全局 OCR 初始化 =================
+# 注意：PaddleOCR 在多进程中需要在进程内部初始化，或者使用全局变量但需小心内存
+# 这里我们采用在 worker 初始化时加载的方式
+ocr_engine = None
+
+def init_worker():
+    """多进程初始化函数"""
+    global ocr_engine
+    if OCR_ENABLE:
+        # use_angle_cls=True 可以处理旋转的图片，但速度稍慢
+        try:
+            ocr_engine = PaddleOCR(use_angle_cls=True, lang="ch", show_log=False)
+        except Exception:
+            print("⚠️ PaddleOCR 初始化失败，将跳过 OCR 步骤")
+            ocr_engine = None
+
+def ocr_image_bytes(img_bytes):
+    """辅助函数：对图片字节流进行 OCR"""
+    global ocr_engine
+    if ocr_engine is None: return ""
+    
+    try:
+        image = Image.open(io.BytesIO(img_bytes)).convert('RGB')
+        img_arr = np.array(image)
+        result = ocr_engine.ocr(img_arr, cls=True)
+        
+        texts = []
+        if result and result[0]:
+            for line in result[0]:
+                # line[1][0] 是识别出的文本，line[1][1] 是置信度
+                texts.append(line[1][0])
+        return "\n".join(texts)
+    except Exception as e:
+        return ""
+
+# ================= 文本清洗与处理 =================
 
 def clean_text(text):
-    """清洗文本：去除多余空白、不可见字符"""
-    if not text:
-        return ""
-    # 将多个空白字符（包括\n, \r, \t）替换为单个空格或换行
-    text = re.sub(r'\s+', ' ', text) 
-    return text.strip()
+    """清洗文本，保留段落结构但去除多余空白"""
+    if not text: return ""
+    # 将连续的3个以上换行符替换为2个，保留段落感
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    # 去除每行末尾的空格
+    lines = [line.strip() for line in text.split('\n')]
+    return "\n".join(lines).strip()
+
+def table_to_markdown(table):
+    """将二维列表表格转换为 Markdown 格式"""
+    if not table or len(table) < 1: return ""
+    
+    # 清洗单元格中的换行符
+    clean_table = [['' if cell is None else str(cell).replace('\n', ' ') for cell in row] for row in table]
+    
+    # 过滤空行
+    clean_table = [row for row in clean_table if any(c.strip() for c in row)]
+    if not clean_table: return ""
+    
+    headers = clean_table[0]
+    rows = clean_table[1:]
+    
+    # 构造 Markdown
+    md = f"\n| {' | '.join(headers)} |\n"
+    md += f"| {' | '.join(['---'] * len(headers))} |\n"
+    for row in rows:
+        md += f"| {' | '.join(row)} |\n"
+    return md
+
+# ================= 核心解析函数 =================
 
 def parse_pdf(filepath):
-    """使用 pdfplumber 解析 PDF (擅长处理表格和布局)"""
-    text_content = []
+    """深度解析 PDF：支持表格剔除、Markdown化、扫描件OCR"""
+    global ocr_engine
+    content_parts = []
+    
     try:
         with pdfplumber.open(filepath) as pdf:
             for i, page in enumerate(pdf.pages):
-                # 1. 提取纯文本
-                page_text = page.extract_text()
-                if page_text:
-                    text_content.append(f"[第{i+1}页]\n{page_text}")
+                page_num = i + 1
+                page_content = []
                 
-                # 2. 提取表格并转为文本 (简单的表格处理)
-                # 金融文档表格很重要，这里做一个简易的序列化
-                tables = page.extract_tables()
-                for table in tables:
-                    # 过滤掉空行和太短的行
-                    valid_rows = [row for row in table if row and any(row)]
-                    if not valid_rows: continue
-                    
-                    # 将表格转为 "列名: 值; 列名: 值" 的格式
-                    header = valid_rows[0]
-                    for row in valid_rows[1:]:
-                        row_str = " | ".join([f"{h}: {v}" for h, v in zip(header, row) if h and v])
-                        text_content.append(f"[表格数据] {row_str}")
-    except Exception as e:
-        print(f"PDF解析错误 {filepath.name}: {e}")
-    return "\n\n".join(text_content)
+                # 1. 处理表格
+                tables = page.find_tables()
+                table_bboxes = [t.bbox for t in tables]
+                
+                # 提取表格并转 Markdown
+                extracted_tables_text = ""
+                if tables:
+                    for table in page.extract_tables():
+                        md_table = table_to_markdown(table)
+                        if md_table:
+                            extracted_tables_text += f"\n[第{page_num}页表格]\n{md_table}\n"
+                
+                # 2. 提取正文 (剔除表格区域)
+                def not_within_tables(obj):
+                    # 过滤掉表格范围内的文本，避免重复
+                    x0, top, x1, bottom = obj["x0"], obj["top"], obj["x1"], obj["bottom"]
+                    for tx0, ttop, tx1, tbottom in table_bboxes:
+                        # 稍微放宽一点判定，只要大部分重叠就过滤
+                        if x0 >= tx0 and x1 <= tx1 and top >= ttop and bottom <= tbottom:
+                            return False
+                    return True
 
-def parse_docx(filepath):
-    """解析 Word 文档"""
-    text_content = []
-    try:
-        doc = docx.Document(filepath)
-        for para in doc.paragraphs:
-            if para.text.strip():
-                text_content.append(para.text.strip())
-        
-        # 解析 Word 中的表格
-        for table in doc.tables:
-            rows = []
-            for row in table.rows:
-                text = [cell.text.strip() for cell in row.cells if cell.text.strip()]
-                if text:
-                    rows.append(" | ".join(text))
-            text_content.append("\n".join(rows))
+                try:
+                    text_only = page.filter(not_within_tables).extract_text()
+                except:
+                    text_only = page.extract_text() # 降级处理
+
+                # 3. 扫描件判断逻辑
+                # 如果提取的文字极少 (<50字)，且开启了OCR，则认为是扫描页或纯图页
+                if (not text_only or len(text_only.strip()) < 50) and OCR_ENABLE and ocr_engine:
+                    # 将页面转为图片进行 OCR
+                    # resolution=200 兼顾速度和精度
+                    try:
+                        img = page.to_image(resolution=200).original
+                        img_byte_arr = io.BytesIO()
+                        img.save(img_byte_arr, format='PNG')
+                        ocr_text = ocr_image_bytes(img_byte_arr.getvalue())
+                        if ocr_text:
+                            page_content.append(f"[第{page_num}页扫描内容/图片文字]\n{ocr_text}")
+                    except Exception as e:
+                        pass # OCR 失败则跳过
+                else:
+                    if text_only:
+                        page_content.append(f"[第{page_num}页正文]\n{text_only}")
+
+                # 合并本页内容
+                full_page_text = "\n".join(page_content) + "\n" + extracted_tables_text
+                if full_page_text.strip():
+                    content_parts.append(full_page_text)
+
     except Exception as e:
-        print(f"Word解析错误 {filepath.name}: {e}")
-    return "\n\n".join(text_content)
+        print(f"⚠️ PDF 解析异常 {filepath.name}: {e}")
+        return ""
+        
+    return "\n\n".join(content_parts)
 
 def parse_excel(filepath):
-    """
-    关键优化：解析 Excel 并语义化
-    将表格行转换为： "产品名称: 稳得利; 收益率: 3.5%; ..."
-    """
-    text_content = []
+    """Excel 解析：保留 Sheet 名，按行转 JSON 字符串"""
+    parts = []
     try:
-        # 读取所有 sheet
         xls = pd.ExcelFile(filepath)
         for sheet_name in xls.sheet_names:
             df = pd.read_excel(xls, sheet_name=sheet_name)
-            
-            # 处理每一行
-            # 将 NaN 填充为空字符串
             df = df.fillna("")
-            columns = df.columns.tolist()
             
-            text_content.append(f"--- 工作表: {sheet_name} ---")
+            # 转换为记录列表
+            records = df.to_dict(orient='records')
             
-            for idx, row in df.iterrows():
-                row_items = []
-                for col in columns:
-                    val = str(row[col]).strip()
-                    if val:
-                        row_items.append(f"{col}: {val}")
-                
-                if row_items:
-                    # 构造语义化句子
-                    row_text = "；".join(row_items)
-                    text_content.append(row_text)
-                    
+            # 将每一行转为语义化字符串
+            sheet_text = []
+            for row in records:
+                # 去除空值
+                clean_row = {k: v for k, v in row.items() if str(v).strip() != ""}
+                if clean_row:
+                    # 使用 JSON 格式，保留 key-value 关系，且节省 Token
+                    sheet_text.append(json.dumps(clean_row, ensure_ascii=False))
+            
+            if sheet_text:
+                parts.append(f"--- 工作表: {sheet_name} ---\n" + "\n".join(sheet_text))
     except Exception as e:
-        print(f"Excel解析错误 {filepath.name}: {e}")
-    return "\n".join(text_content)
+        print(f"⚠️ Excel 解析异常 {filepath.name}: {e}")
+    return "\n\n".join(parts)
+
+def parse_docx(filepath):
+    """Word 解析：合并表格与文本"""
+    parts = []
+    try:
+        doc = docx.Document(filepath)
+        
+        # 按文档顺序遍历
+        # python-docx 的 iter_block_items 比较复杂，这里简单分开处理
+        # 实际应用中，文本和表格的顺序可能会乱，但在 RAG 中影响有限
+        
+        # 1. 提取段落
+        text_paras = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+        if text_paras:
+            parts.append("\n".join(text_paras))
+            
+        # 2. 提取表格
+        for table in doc.tables:
+            rows = []
+            for row in table.rows:
+                cells = [cell.text.strip().replace('\n', ' ') for cell in row.cells]
+                rows.append(cells)
+            md = table_to_markdown(rows)
+            if md:
+                parts.append(f"\n[表格]\n{md}")
+                
+    except Exception as e:
+        print(f"⚠️ Word 解析异常 {filepath.name}: {e}")
+    return "\n\n".join(parts)
 
 def parse_ppt(filepath):
-    """解析 PPT"""
-    text_content = []
+    """PPT 解析"""
+    parts = []
     try:
         prs = Presentation(filepath)
         for i, slide in enumerate(prs.slides):
+            page_num = i + 1
             slide_texts = []
             for shape in slide.shapes:
-                if hasattr(shape, "text"):
-                    clean = clean_text(shape.text)
-                    if clean:
-                        slide_texts.append(clean)
-            if slide_texts:
-                text_content.append(f"[PPT页码 {i+1}] " + " ".join(slide_texts))
-    except Exception as e:
-        print(f"PPT解析错误 {filepath.name}: {e}")
-    return "\n\n".join(text_content)
+                if hasattr(shape, "text") and shape.text.strip():
+                    slide_texts.append(shape.text.strip())
+                
+                # 如果 PPT 里有图片，且开启 OCR (PPT里的图片通常是关键图表)
+                if hasattr(shape, "image") and OCR_ENABLE:
+                    try:
+                        image_blob = shape.image.blob
+                        ocr_res = ocr_image_bytes(image_blob)
+                        if ocr_res:
+                            slide_texts.append(f"[图片文字] {ocr_res}")
+                    except:
+                        pass
 
-def chunk_text(text, doc_name, start_id):
+            if slide_texts:
+                parts.append(f"[PPT 第{page_num}页]\n" + "\n".join(slide_texts))
+    except Exception as e:
+        print(f"⚠️ PPT 解析异常 {filepath.name}: {e}")
+    return "\n\n".join(parts)
+
+def parse_image_file(filepath):
+    """直接解析图片文件 (PNG/JPG)"""
+    if not OCR_ENABLE: return ""
+    try:
+        with open(filepath, "rb") as f:
+            img_bytes = f.read()
+        text = ocr_image_bytes(img_bytes)
+        return f"[图片文件内容]\n{text}"
+    except Exception as e:
+        print(f"⚠️ 图片解析异常 {filepath.name}: {e}")
+        return ""
+
+def parse_txt(filepath):
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            return f.read()
+    except UnicodeDecodeError:
+        try:
+            with open(filepath, 'r', encoding='gbk') as f:
+                return f.read()
+        except:
+            return ""
+    except Exception:
+        return ""
+
+# ================= 分块逻辑 (优化版) =================
+
+def chunk_text_optimized(text, doc_name, start_id):
     """
-    优化的分块逻辑：
-    1. 优先在句号、感叹号、问号、换行符处切分
-    2. 保证块长度在 CHUNK_SIZE 附近
+    优化后的滑动窗口分块：
+    1. 基于标点符号分句，保证句子完整性。
+    2. 滑动窗口重叠。
     """
     chunks = []
-    if not text:
-        return chunks, start_id
+    if not text: return chunks, start_id
 
-    # 简单的句子切分 (可以根据需要引入更复杂的 nltk 或 LTP，但这里保持轻量)
-    # 使用正则表达式在标点符号后切分，保留标点
+    # 1. 分句 (保留标点)
     sentences = re.split(r'(。|！|？|\n\n)', text)
-    
-    current_chunk = ""
-    
-    # 重新组合句子
-    processed_sentences = []
-    temp_sent = ""
+    new_sentences = []
+    temp = ""
     for s in sentences:
-        temp_sent += s
+        temp += s
         if s in ['。', '！', '？', '\n\n']:
-            processed_sentences.append(temp_sent)
-            temp_sent = ""
-    if temp_sent:
-        processed_sentences.append(temp_sent)
+            new_sentences.append(temp)
+            temp = ""
+    if temp: new_sentences.append(temp)
+    
+    # 去除空句子
+    new_sentences = [s for s in new_sentences if s.strip()]
 
-    for sentence in processed_sentences:
-        if len(current_chunk) + len(sentence) <= CHUNK_SIZE:
-            current_chunk += sentence
+    # 2. 滑动窗口
+    current_chunk = []
+    current_len = 0
+    
+    i = 0
+    while i < len(new_sentences):
+        sent = new_sentences[i]
+        sent_len = len(sent)
+        
+        if current_len + sent_len <= CHUNK_SIZE:
+            current_chunk.append(sent)
+            current_len += sent_len
+            i += 1
         else:
-            if current_chunk:
+            # 当前块满了
+            chunk_text = "".join(current_chunk)
+            if chunk_text:
+                # 添加元数据到文本头部，增强检索效果
+                final_text = f"【来源：{doc_name}】\n{chunk_text}"
                 chunks.append({
                     "chunk_id": f"{doc_name}_{start_id:06d}",
                     "doc_name": doc_name,
-                    "text": current_chunk.strip()
+                    "text": final_text
                 })
                 start_id += 1
-                # 处理重叠：取当前块的后 OVERLAP 个字符作为下一个块的开始
-                # 但为了保持句子完整性，这里简单处理，直接把当前句子作为新块的开始
-                current_chunk = sentence
-            else:
-                # 单个句子过长（超过CHUNK_SIZE），强制切分
-                # 这里可以做更细粒度的切分，目前简单截断
-                while len(sentence) > CHUNK_SIZE:
+            
+            # 处理重叠 (回退逻辑)
+            # 往回找，凑够 OVERLAP 长度的句子作为下一块的开头
+            overlap_buffer = []
+            overlap_len = 0
+            back_idx = i - 1
+            while back_idx >= 0:
+                b_sent = new_sentences[back_idx]
+                if overlap_len + len(b_sent) > OVERLAP:
+                    break
+                overlap_buffer.insert(0, b_sent)
+                overlap_len += len(b_sent)
+                back_idx -= 1
+            
+            current_chunk = overlap_buffer
+            current_len = overlap_len
+            
+            # 如果单句就超级长（超过 CHUNK_SIZE），强制切分
+            if len(sent) > CHUNK_SIZE:
+                # 这里的简单切分，实际可以更细
+                sent_parts = [sent[j:j+CHUNK_SIZE] for j in range(0, len(sent), CHUNK_SIZE)]
+                for part in sent_parts:
+                    final_text = f"【来源：{doc_name}】\n{part}"
                     chunks.append({
                         "chunk_id": f"{doc_name}_{start_id:06d}",
                         "doc_name": doc_name,
-                        "text": sentence[:CHUNK_SIZE]
+                        "text": final_text
                     })
                     start_id += 1
-                    sentence = sentence[CHUNK_SIZE:]
-                current_chunk = sentence
+                current_chunk = []
+                current_len = 0
+                i += 1
     
-    # 处理最后一个块
+    # 处理最后剩余的
     if current_chunk:
+        chunk_text = "".join(current_chunk)
+        final_text = f"【来源：{doc_name}】\n{chunk_text}"
         chunks.append({
             "chunk_id": f"{doc_name}_{start_id:06d}",
             "doc_name": doc_name,
-            "text": current_chunk.strip()
+            "text": final_text
         })
         start_id += 1
         
     return chunks, start_id
 
+# ================= 主任务调度 =================
+
+def process_file(filepath):
+    """单个文件处理入口"""
+    suffix = filepath.suffix.lower()
+    text = ""
+    
+    try:
+        if suffix == ".pdf":
+            text = parse_pdf(filepath)
+        elif suffix in [".docx", ".doc"]:
+            text = parse_docx(filepath)
+        elif suffix in [".xlsx", ".xls"]:
+            text = parse_excel(filepath)
+        elif suffix in [".pptx", ".ppt"]:
+            text = parse_ppt(filepath)
+        elif suffix in [".png", ".jpg", ".jpeg"]:
+            text = parse_image_file(filepath)
+        elif suffix in [".txt", ".md"]:
+            text = parse_txt(filepath)
+        else:
+            return []
+
+        cleaned_text = clean_text(text)
+        if not cleaned_text: return []
+        
+        chunks, _ = chunk_text_optimized(cleaned_text, filepath.name, 0)
+        return chunks
+
+    except Exception as e:
+        print(f"❌ 文件处理失败 {filepath}: {e}")
+        return []
+
 def main():
     if OUTPUT_FILE.exists():
         OUTPUT_FILE.unlink()
-
+        
     files = list(DATA_DIR.rglob("*.*"))
-    print(f"发现 {len(files)} 个文件，开始解析...")
+    print(f"📂 扫描到 {len(files)} 个文件，启动 {MAX_WORKERS} 个进程进行解析...")
+    print(f"🔄 OCR 状态: {'开启 (PaddleOCR)' if OCR_ENABLE else '关闭'}")
 
-    total_chunks = 0
+    all_chunks = []
     
-    # 用于统计不同类型文件的数量
-    file_stats = {"pdf": 0, "docx": 0, "xlsx": 0, "pptx": 0, "txt": 0, "fail": 0}
+    # 使用多进程加速
+    with ProcessPoolExecutor(max_workers=MAX_WORKERS, initializer=init_worker) as executor:
+        # 使用 tqdm 显示进度
+        results = list(tqdm(executor.map(process_file, files), total=len(files), unit="file"))
+        
+        for res in results:
+            if res:
+                all_chunks.extend(res)
 
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f_out:
-        for fp in tqdm(files, desc="Processing"):
-            suffix = fp.suffix.lower()
-            text = ""
+    # 写入结果
+    print(f"💾 正在写入 {len(all_chunks)} 个数据块到 {OUTPUT_FILE} ...")
+    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+        for chunk in all_chunks:
+            f.write(json.dumps(chunk, ensure_ascii=False) + "\n")
             
-            try:
-                if suffix == ".pdf":
-                    text = parse_pdf(fp)
-                    file_stats["pdf"] += 1
-                elif suffix in [".docx", ".doc"]:
-                    text = parse_docx(fp)
-                    file_stats["docx"] += 1
-                elif suffix in [".xlsx", ".xls"]:
-                    text = parse_excel(fp) # 这里的解析非常关键
-                    file_stats["xlsx"] += 1
-                elif suffix in [".pptx", ".ppt"]:
-                    text = parse_ppt(fp)
-                    file_stats["pptx"] += 1
-                elif suffix in [".txt", ".md"]:
-                    try:
-                        with open(fp, 'r', encoding='utf-8') as f:
-                            text = f.read()
-                    except UnicodeDecodeError:
-                        try:
-                            with open(fp, 'r', encoding='gbk') as f:
-                                text = f.read()
-                        except:
-                            pass
-                    file_stats["txt"] += 1
-                else:
-                    continue # 跳过图片和其他文件
-                
-                # 执行分块
-                clean_content = clean_text(text)
-                if len(clean_content) < 10: # 跳过几乎没内容的文档
-                    continue
-                    
-                chunks, _ = chunk_text(clean_content, fp.name, 0)
-                
-                # 写入文件
-                for chunk in chunks:
-                    f_out.write(json.dumps(chunk, ensure_ascii=False) + "\n")
-                    total_chunks += 1
-                    
-            except Exception as e:
-                print(f"\n处理文件 {fp.name} 失败: {str(e)}")
-                file_stats["fail"] += 1
-
-    print("\n" + "="*30)
-    print(f"处理完成！")
-    print(f"生成的 Chunks 总数: {total_chunks}")
-    print(f"输出文件: {OUTPUT_FILE.absolute()}")
-    print(f"文件统计: {file_stats}")
-    print("="*30)
+    print("✅ 解析任务完成！")
 
 if __name__ == "__main__":
     main()
