@@ -4,30 +4,37 @@ numpy>=1.26.0
 tqdm
 openpyxl
 scikit-learn
+# 用于 OCR 图像处理的底层库 (Headless 版本适合云服务器，不依赖 GUI)
+opencv-python-headless
 
-# === 2. 文档解析 (保持轻量) ===
+# === 2. 文档解析与 OCR (核心新增) ===
 pdfplumber>=0.10.3
 python-docx
 python-pptx
+# 关键新增：OCR 识别库
+paddleocr>=2.7.0
+# 关键新增：PaddlePaddle 深度学习框架 (建议使用 GPU 版)
+paddlepaddle-gpu>=2.6.0
 
-# === 3. AI 模型核心 (GPU版) ===
-# 注意：云平台通常预装了 Torch，如果没有，pip 会自动安装带 CUDA 的最新版
+# === 3. AI 模型核心 (PyTorch) ===
+# 云平台通常预装 Torch，但写上以防万一
 torch>=2.1.0
 torchvision
 transformers>=4.37.2
 accelerate>=0.27.0
 
-# === 4. 检索与重排序 ===
-# 核心库：支持 BGE-M3 和 Reranker
+# === 4. 检索与重排序 (RAG 核心) ===
+# BGE-M3 和 Reranker 的官方库
 FlagEmbedding>=1.2.0
 sentence-transformers>=2.3.1
 
-# 向量检索：云端Linux推荐用 GPU 版 Faiss
+# 向量检索：GPU 版 Faiss (极速检索)
 faiss-gpu>=1.7.2
 
-# 稀疏检索 & 分词
+# 稀疏检索 & 中文分词
 rank_bm25
 jieba
 
-# === 5. 下载加速 ===
+# === 5. 工具与加速 ===
+huggingface_hub
 modelscope

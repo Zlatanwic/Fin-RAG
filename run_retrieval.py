@@ -1,6 +1,9 @@
 import os
-# 1. 强制开启镜像加速
 os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+
+
+
+
 
 import json
 import pickle
@@ -12,26 +15,19 @@ import torch
 import gc
 import sqlite3
 from tqdm import tqdm
-from FlagEmbedding import BGEM3FlagModel, FlagReranker
-from huggingface_hub import snapshot_download
+from pathlib import Path
 
-# ================= ⚡️ RTX 5090 满血配置 =================
-TEST_FILE = "test_100.xlsx"
+# ================= 配置 =================
+TEST_FILE = "test_100.xlsx" # 建议你手动重命名为 xlsx
 RESULT_FILE = "result.json"
-DB_FILE = "docs.db"
-
-TOP_K_RETRIEVAL = 100   # 召回 100 个
-TOP_K_RERANK = 3        # 最终 Top 3
-
-DEVICE = "cuda"
-USE_FP16 = True         # 开启 FP16 加速模型推理
-
-EMBED_MODEL_NAME = 'BAAI/bge-m3'
-RERANK_MODEL_NAME = 'BAAI/bge-reranker-v2-m3'
-
-# ================= 工具函数 =================
+DB_FILE = "docs.db"         # 临时数据库文件
+TOP_K_RETRIEVAL = 15
+TOP_K_RERANK = 3
+USE_FP16 = False
+DEVICE = "cpu"
 
 def load_test_data(filepath):
+    """强制读取测试集"""
     print(f"📖 读取测试题: {filepath}")
     try:
         return pd.read_excel(filepath, engine='openpyxl')
@@ -42,82 +38,75 @@ def load_test_data(filepath):
             return pd.read_csv(filepath, encoding='gbk')
 
 def init_database():
+    """将 chunks.jsonl 写入 SQLite 数据库，避免占用内存"""
     if os.path.exists(DB_FILE):
-        print("✅ 数据库 docs.db 已就绪。")
+        print("✅ 检测到已存在数据库 docs.db，跳过构建。")
         return
-    print("mb 正在构建数据库...")
-    # ... (数据库构建代码省略，假设你已经有了，如果没了请把之前 build_index 里的拷过来) ...
-    # 为节省篇幅，这里假设 docs.db 已经在 build_index 阶段生成好了
-    # 如果你重新上传了数据，请务必运行一次 2_build_index.py
 
-def get_texts_from_db(doc_ids):
+    print("mb 正在构建轻量级数据库 (docs.db) ...")
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS docs
+                 (id INTEGER PRIMARY KEY, doc_name TEXT, text TEXT)''')
+    
+    # 读取 chunks.jsonl (逐行读取，不占内存)
+    # 注意：这里假设 chunks.jsonl 的行号就是索引 ID (0, 1, 2...)
+    # 这与 build_index.py 的逻辑是一致的
+    count = 0
+    batch_data = []
+    
+    with open("chunks.jsonl", "r", encoding="utf-8") as f:
+        for idx, line in tqdm(enumerate(f), desc="写入数据库"):
+            if not line.strip(): continue
+            item = json.loads(line)
+            # 我们用行号 idx 作为 ID，方便后续通过 Faiss ID 查找
+            batch_data.append((idx, item['doc_name'], item['text']))
+            
+            if len(batch_data) >= 1000:
+                c.executemany("INSERT INTO docs VALUES (?,?,?)", batch_data)
+                conn.commit()
+                batch_data = []
+            count += 1
+            
+    if batch_data:
+        c.executemany("INSERT INTO docs VALUES (?,?,?)", batch_data)
+        conn.commit()
+        
+    conn.close()
+    print(f"✅ 数据库构建完成，共 {count} 条数据。")
+
+def get_texts_from_db(doc_ids):
+    """从数据库批量获取文本"""
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    
+    # sql 查询
     placeholders = ','.join('?' for _ in doc_ids)
     query = f"SELECT id, doc_name, text FROM docs WHERE id IN ({placeholders})"
     c.execute(query, doc_ids)
+    
     results = {row[0]: {'doc_name': row[1], 'text': row[2]} for row in c.fetchall()}
     conn.close()
     return results
 
-def sliding_window_score(reranker, query, doc_name, full_text):
-    """滑动窗口打分"""
-    MAX_LEN = 512 
-    OVERLAP = 128
-    title_tag = f"《{doc_name}》"
-    
-    if len(full_text) < 5: return -999
-    
-    if len(full_text) + len(query) < MAX_LEN:
-        pair = [query, f"{title_tag} {full_text}"]
-        score = reranker.compute_score([pair])
-        return score[0] if isinstance(score, list) else score
-
-    step = MAX_LEN - OVERLAP - len(title_tag) - 50
-    if step <= 0: step = 200
-    
-    chunks = []
-    for i in range(0, len(full_text), step):
-        chunk_text = full_text[i : i + (MAX_LEN - len(title_tag) - 50)]
-        if len(chunk_text) < 5: continue
-        chunks.append([query, f"{title_tag} {chunk_text}"])
-    
-    if not chunks: return -999
-
-    scores = reranker.compute_score(chunks)
-    if isinstance(scores, float): scores = [scores]
-    return max(scores)
-
-def robust_download(repo_id):
-    try:
-        print(f"📥 正在下载/加载模型: {repo_id} ...")
-        return snapshot_download(
-            repo_id=repo_id, 
-            ignore_patterns=["*.DS_Store", "imgs/*"], 
-            local_files_only=False
-        )
-    except Exception as e:
-        print(f"⚠️ 下载警告: {e}，尝试直接加载名称...")
-        return repo_id
-
-# ================= 主程序 =================
-
 def main():
-    print(f"🚀 启动云端 GPU 极速检索 (RTX 5090 满血版)...")
+    print(f"🚀 启动超低内存检索 (DB模式)...")
     
-    # 检查数据库是否存在
-    if not os.path.exists(DB_FILE):
-        print("❌ 错误: docs.db 不存在！请先运行 2_build_index.py 生成数据库。")
-        return
+    # 0. 准备数据库
+    init_database()
 
+    # 1. 读取问题
     df = load_test_data(TEST_FILE)
+    print(f"✅ 读取到 {len(df)} 个问题")
     
-    id_col = "question_id" 
+    # 锁定列名
+    id_col = "question_id"
     q_col = "question"
     
     queries = []
     q_ids = []
     for _, row in df.iterrows():
+        # ID清洗
         raw = row[id_col]
         try:
             clean = str(int(float(raw)))
@@ -126,91 +115,89 @@ def main():
         q_ids.append(clean)
         queries.append(str(row[q_col]).strip())
 
-    # ---------------------------------------------------
-    # 1. BGE-M3 向量计算
-    # ---------------------------------------------------
-    print(f"\n⚡️ [1/3] 加载 Embedding 模型...")
-    model_path = robust_download(EMBED_MODEL_NAME)
-    embed_model = BGEM3FlagModel(model_path, use_fp16=USE_FP16, device=DEVICE)
+    # -------------------------------------------------------
+    # 第一步：计算问题向量 (BGE-M3)
+    # -------------------------------------------------------
+    print("\n[1/3] 加载 BGE-M3 计算向量...")
+    from FlagEmbedding import BGEM3FlagModel
+    model = BGEM3FlagModel('BAAI/bge-m3', use_fp16=False, device=DEVICE)
+    q_vecs = model.encode(queries, return_dense=True)["dense_vecs"]
     
-    print("   >>> 计算问题向量...")
-    q_vecs = embed_model.encode(queries, return_dense=True)["dense_vecs"]
-    
-    # 🔥🔥🔥 核心修复：强制转换为 float32 🔥🔥🔥
-    # Faiss 不支持 float16，必须转！
-    q_vecs = q_vecs.astype(np.float32)
-    
-    del embed_model
-    torch.cuda.empty_cache()
+    del model
+    gc.collect()
+    print("   --> BGE-M3 已卸载")
 
-    # ---------------------------------------------------
-    # 2. 索引召回 (Recall) - 矩阵批量加速版
-    # ---------------------------------------------------
-    print(f"\n⚡️ [2/3] 加载索引 (TopK={TOP_K_RETRIEVAL})...")
+    # -------------------------------------------------------
+    # 第二步：索引召回 (Faiss + BM25)
+    # -------------------------------------------------------
+    print("\n[2/3] 加载索引进行召回...")
     index = faiss.read_index("faiss.index")
     with open("bm25.index", "rb") as f: bm25 = pickle.load(f)
     jieba.initialize()
     
-    candidates_map = []
+    candidates_map = [] # 存每道题的 [id1, id2, ...]
     
-    # A. 向量召回 (Faiss 批量搜索)
-    print("   >>> Faiss 批量搜索中...")
-    # 直接把所有问题的向量扔进去，一次算出所有结果！
-    D, I = index.search(q_vecs, TOP_K_RETRIEVAL)
-    
-    # B. 关键词召回 & 合并
-    print("   >>> BM25 搜索 & 结果合并...")
-    for i, query in tqdm(enumerate(queries), total=len(queries)):
-        # Dense 结果 (从矩阵里取)
-        dense_ids = I[i].tolist()
+    for i, query in tqdm(enumerate(queries), total=len(queries), desc="召回中"):
+        # Dense
+        D, I = index.search(q_vecs[i].reshape(1, -1), TOP_K_RETRIEVAL)
+        dense_ids = I[0].tolist()
         
-        # Sparse 结果
+        # Sparse
         tokenized = list(jieba.cut_for_search(query))
         scores = bm25.get_scores(tokenized)
         sparse_ids = np.argsort(scores)[::-1][:TOP_K_RETRIEVAL].tolist()
         
+        # 合并去重
         candidates_map.append(list(set(dense_ids + sparse_ids)))
 
     del index
     del bm25
     del q_vecs
-    torch.cuda.empty_cache()
+    gc.collect()
+    print("   --> 索引已卸载")
 
-    # ---------------------------------------------------
-    # 3. Rerank 精排 (Sliding Window)
-    # ---------------------------------------------------
-    print(f"\n⚡️ [3/3] 加载 {RERANK_MODEL_NAME} 进行深度精排...")
-    rerank_path = robust_download(RERANK_MODEL_NAME)
-    reranker = FlagReranker(rerank_path, use_fp16=USE_FP16) 
+    # -------------------------------------------------------
+    # 第三步：数据库取数 + Rerank精排
+    # -------------------------------------------------------
+    print("\n[3/3] 加载 Reranker 进行精排...")
+    from FlagEmbedding import FlagReranker
+    reranker = FlagReranker('BAAI/bge-reranker-v2-m3', use_fp16=False)
     
     final_results = []
     
-    print("   >>> 开始滑动窗口重排序...")
-    for i, (qid, query) in tqdm(enumerate(zip(q_ids, queries)), total=len(queries)):
+    for i, (qid, query) in tqdm(enumerate(zip(q_ids, queries)), total=len(queries), desc="精排中"):
         target_ids = candidates_map[i]
+        
+        # 🔥 关键：从数据库读取这几十条文本，不占内存
         docs_info = get_texts_from_db(target_ids)
         
-        scored_docs = []
+        pairs = []
+        valid_indices = []
         
         for doc_id in target_ids:
             if doc_id not in docs_info: continue
-            info = docs_info[doc_id]
+            # 截断文本防止爆内存
+            text = docs_info[doc_id]['text'][:400]
+            pairs.append([query, text])
+            valid_indices.append(doc_id)
             
-            # 🌟 调用滑动窗口打分
-            score = sliding_window_score(reranker, query, info['doc_name'], info['text'])
-            scored_docs.append((doc_id, score))
-            
-        # 排序取 Top 3
-        scored_docs.sort(key=lambda x: x[1], reverse=True)
-        top_k = scored_docs[:TOP_K_RERANK]
-        
         knowledge_points = []
-        for doc_id, _ in top_k:
-            info = docs_info[doc_id]
-            clean_text = info['text'].replace("\n", " ").strip()
-            content = f"【来源：{info['doc_name']}】 {clean_text}"
-            knowledge_points.append(content[:1450])
+        if pairs:
+            scores = reranker.compute_score(pairs)
+            if isinstance(scores, float): scores = [scores]
+            
+            # 排序取 Top 3
+            top_k = np.argsort(scores)[-TOP_K_RERANK:][::-1]
+            
+            for k in top_k:
+                doc_id = valid_indices[k]
+                info = docs_info[doc_id]
+                # 格式化
+                clean_text = info['text'].replace("\n", " ").strip()
+                content = f"【来源：{info['doc_name']}】 {clean_text}"
+                knowledge_points.append(content[:1450])
         
+        # 兜底
         while len(knowledge_points) < 3:
             knowledge_points.append("暂无相关信息")
             
@@ -223,7 +210,10 @@ def main():
     with open(RESULT_FILE, "w", encoding="utf-8") as f:
         json.dump(final_results, f, ensure_ascii=False, indent=2)
         
-    print(f"🎉 满血版跑完！结果: {RESULT_FILE}")
+    print("\n" + "="*40)
+    print(f"🎉 终于成功了！结果保存在: {RESULT_FILE}")
+    print(f"请重命名 test_100.csv 为 test_100.xlsx 以防万一。")
+    print("="*40)
 
 if __name__ == "__main__":
     main()
