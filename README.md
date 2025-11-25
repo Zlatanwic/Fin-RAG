@@ -12,7 +12,8 @@ pip install -r requirements.txt
 python api_server.py
 ```
 若成功，可以打开localhost:8000查看前端
-
+## Dev
+如果你想基于本项目继续开发，parse_and_chunk.py,build_index.py,run_retrieval.py三步走是核心的训练过程，可以进行后续的优化，也可以重新生成db文件以及索引文件
 ## Tech Satck
 ### Backend
 + 核心框架：使用了python+faskapi框架
@@ -26,6 +27,13 @@ python api_server.py
   + 关键词检索: Rank_BM25，用于传统的稀疏检索（关键词匹配）。
 ### Frontend
 由于这并不是一个web为主的系统，前端只使用了html,js,css原生三件套
+
+### 后续优化
++ 可以引入llm api对回答结果进行润色
++ 完善web结构
++ 使用更多的金融数据训练模型
++ 使用性能更好的ocr，分词器等等工具完善索引
++ 等等...
 
 
 
