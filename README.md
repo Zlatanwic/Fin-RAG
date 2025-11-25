@@ -7,14 +7,14 @@
 
 ```bash
 conda create -n finrag python=3.10
-conda activate finrag、
+conda activate finrag
 pip install -r requirements.txt
 python api_server.py
 ```
 若成功，可以打开localhost:8000查看前端
 ## Dev
 如果你想基于本项目继续开发，parse_and_chunk.py,build_index.py,run_retrieval.py三步走是核心的训练过程，可以进行后续的优化，也可以重新生成db文件以及索引文件
-## Tech Satck
+## Tech Stack
 ### Backend
 + 核心框架：使用了python+faskapi框架
 + 服务器: Uvicorn (ASGI 服务器)
