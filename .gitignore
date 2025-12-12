@@ -5,3 +5,5 @@ faiss.index
 metadata.json
 test_100.xlsx
 data
+frontend/node_modules
+static

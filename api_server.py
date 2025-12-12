@@ -11,7 +11,7 @@ import jieba
 import torch
 import gc
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -174,13 +174,56 @@ async def chat_endpoint(request: ChatRequest):
                 score=float(score)
             ))
 
-    # 4. Construct Response
-    # Since we don't have an LLM, we construct a summary from the top result
+    # 4. Construct Response (LLM Generation)
     if final_sources:
-        best_match = final_sources[0]
-        response_text = f"根据检索结果，最相关的信息来自 **{best_match.doc_name}**：\n\n{best_match.text}"
+        # Construct Context
+        context_str = "\n\n".join([
+            f"--- 文档 {i+1}: {s.doc_name} ---\n{s.text}" 
+            for i, s in enumerate(final_sources)
+        ])
+
+        # System & User Prompt
+        system_prompt = (
+            "你是一个专业的金融分析助手。请基于提供的文档内容回答用户问题。\n"
+            "要求：\n"
+            "1. 回答要逻辑清晰，结构化。\n"
+            "2. 如果通过文档无法回答，请直接说明“现有文档中未找到相关信息”。\n"
+            "3. 保持客观，无需过多客套话。"
+        )
+        user_prompt = f"用户问题：{query}\n\n参考文档：\n{context_str}"
+
+        print("🤖 Generating response with LLM...")
+        try:
+            # Check for API Key in environment or use a default/placeholder
+            # NOTE: User should set OPENAI_API_KEY and OPENAI_BASE_URL (if using DeepSeek/etc)
+            import openai
+            
+            # ================= 配置：在这里硬编码你的 API Key =================
+            # 示例：api_key = "sk-1234567890abcdef"
+            api_key = "sk-9765b1e8bfce4ba2be8464e8f5d71c68" 
+            base_url = "https://api.deepseek.com" # 默认 DeepSeek，可改为其他
+            # ===============================================================
+
+            client = openai.OpenAI(api_key=api_key, base_url=base_url)
+
+            response = client.chat.completions.create(
+                model="deepseek-chat", # 或者 "gpt-3.5-turbo", 根据实际使用的 API 调整
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                stream=False, # 目前前端只支持一次性返回的模拟流式
+                temperature=0.3
+            )
+            
+            response_text = response.choices[0].message.content
+        except Exception as e:
+            print(f"❌ LLM Generation Failed: {e}")
+            response_text = f"**LLM 生成失败**（请检查后端 API Key 配置）：{e}\n\n--- 原始检索结果 ---\n" + \
+                            final_sources[0].text[:500] + "..."
+            
     else:
-        response_text = "抱歉，没有找到相关信息。"
+        response_text = "抱歉，知识库中没有找到相关信息。"
 
     return ChatResponse(
         response=response_text,
