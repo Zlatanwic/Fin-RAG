@@ -1,23 +1,11 @@
-﻿from pydantic import BaseModel
+from __future__ import annotations
+
+from dataclasses import dataclass
 
 
-class ChatRequest(BaseModel):
-    message: str
-
-
-class Source(BaseModel):
+@dataclass(frozen=True)
+class Source:
     chunk_id: str
     doc_name: str
     text: str
     score: float
-
-
-class ChatResponse(BaseModel):
-    response: str
-    sources: list[Source]
-
-
-class HealthResponse(BaseModel):
-    status: str
-    device: str
-    issues: list[str]

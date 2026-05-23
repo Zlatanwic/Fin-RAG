@@ -16,7 +16,7 @@ resources = GlobalResources()
 
 def initialize_resources() -> GlobalResources:
     resources.startup_issues = get_startup_issues()
-    print("Starting server...")
+    print("Loading retrieval resources...")
     for issue in resources.startup_issues:
         print(f"Startup warning: {issue}")
 
@@ -45,7 +45,7 @@ def initialize_resources() -> GlobalResources:
 
 
 def cleanup_resources() -> None:
-    print("Shutting down...")
+    print("Releasing retrieval resources...")
     del resources.model
     del resources.reranker
     del resources.index

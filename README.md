@@ -1,21 +1,20 @@
-﻿# Fin-RAG
+# Fin-RAG
 
-一个基于 FastAPI + Vue 3 的金融问答 RAG 项目。当前版本已经完成前四批重构，并切换到 `uv` 作为 Python 依赖管理入口。
+一个纯 Python 的金融问答 RAG 项目，全部能力通过命令行接口（`cli.py`）暴露。检索采用 BM25 + Faiss 混合召回，再用 BGE-Reranker 重排，最后交给 OpenAI 兼容的 LLM（默认 DeepSeek）生成答案。
 
-- LLM 密钥不再写死在源码里
+- 无前端、无 Web 服务，纯 Python + CLI
+- LLM 密钥从环境变量读取，不写死在源码里
 - 配置集中在 `config.py`
-- 在线服务拆成 `resources / retrieval / generation / storage`
-- 离线脚本与在线服务共享同一套路径和模型配置
+- 在线检索逻辑拆成 `resources / retrieval / generation / storage`
+- 离线脚本与交互式问答共享同一套路径和模型配置
 - `row_id / chunk_id / docs.db` 契约已统一
-- 增加了 `/api/health` 和 `/api/chat` 的集成测试
-- 历史产物已经迁移到 `artifacts/` 和 `outputs/`
-- Python 依赖现在以 `pyproject.toml` 为唯一来源，由 `uv` 管理
+- Python 依赖以 `pyproject.toml` 为唯一来源，由 `uv` 管理
 
 ## Project Layout
 
 ```text
 E:/Fin-RAG
-|- api_server.py                  # FastAPI 薄入口
+|- cli.py                         # 唯一 CLI 入口（parse / index / batch / query / chat / check）
 |- config.py                      # 集中配置
 |- pyproject.toml                 # uv 依赖定义
 |- .python-version                # uv 默认 Python 版本
@@ -25,27 +24,21 @@ E:/Fin-RAG
 |  |- retrieval.py                # 混合检索与重排
 |  |- generation.py               # LLM 生成与降级逻辑
 |  |- storage.py                  # SQLite 契约与读取
-|  |- schemas.py                  # API 数据模型
+|  |- schemas.py                  # Source 数据模型（frozen dataclass）
 |- parse_and_chunk.py             # 文档解析与切块
 |- build_index.py                 # 构建 BM25 / Faiss 索引并重建 docs.db
-|- run_retrieval.py               # 离线检索脚本
-|- tests/                         # 单测与集成测试
+|- run_retrieval.py               # 批量离线检索
+|- tests/                         # 单元测试
 |- artifacts/
 |  |- chunks/                     # chunks.jsonl
 |  |- indexes/                    # docs.db / faiss.index / bm25.index
 |  |- metadata/                   # metadata 文件
-|  |- legacy/                     # 历史备份产物
 |- outputs/                       # 离线结果文件
-|- frontend/                      # Vue 3 前端
-|  |- .npmrc                      # pnpm 在 exFAT 上使用 hoisted linker
-|- assets/                        # README 配图等静态素材
-|- static/                        # 前端构建产物（运行时生成）
 ```
 
 ## Requirements
 
 - `uv`
-- Node.js 18+
 - 可访问模型下载源，或提前把模型缓存到本地
 
 ## Environment Setup
@@ -64,36 +57,45 @@ uv sync --group yun --no-default-groups
 
 说明：
 
-- 默认 `uv sync` 会安装 `cpu` 依赖组，其中包含 `faiss-cpu`
-- `yun` 组用于云端或 GPU 场景，包含 `faiss-gpu`、`paddleocr`、`paddlepaddle-gpu` 等附加依赖
-- `requirements.txt` 和 `requirements-yun.txt` 现在仅作为历史参考，`pyproject.toml` 才是依赖来源
+- 默认 `uv sync` 安装 `cpu` 依赖组（含 `faiss-cpu`）
+- `yun` 组用于云端或 GPU 场景，含 `faiss-gpu`、`paddleocr`、`paddlepaddle-gpu` 等
+- `requirements.txt` 与 `requirements-yun.txt` 仅作历史参考，`pyproject.toml` 才是依赖来源
 
-安装前端依赖：
-
-```powershell
-cd frontend
-npm install
-```
-
-如果你使用 `pnpm`，仓库已经在 `frontend/.npmrc` 中设置了：
-
-```ini
-node-linker=hoisted
-```
-
-这样在 `E:` 盘这类 `exFAT` 文件系统上不会因为 symlink 不受支持而安装失败。
-
-复制环境变量模板并按需设置：
+复制环境变量模板并填入自己的密钥：
 
 ```powershell
 Copy-Item .env.example .env.local
 ```
 
-当前项目没有自动加载 `.env.local`，请在启动前手动设置关键环境变量，例如：
+项目不会自动加载 `.env.local`，请在运行前手动设置关键环境变量：
 
 ```powershell
 $env:LLM_API_KEY="your-api-key"
 $env:LLM_BASE_URL="https://api.deepseek.com"
+```
+
+## CLI
+
+所有功能通过 `cli.py` 调用，统一入口：
+
+```powershell
+uv run python cli.py <command> [args]
+```
+
+| Command            | 说明                                                         |
+| ------------------ | ------------------------------------------------------------ |
+| `parse`            | 解析 `data/` 下的文档，输出 `artifacts/chunks/chunks.jsonl` |
+| `index`            | 构建 BM25 / Faiss 索引并重建 `docs.db`                       |
+| `batch`            | 对测试集批量检索，输出 `outputs/result.json`                 |
+| `query "<问题>"`   | 单次问答（检索 + 重排 + 生成），打印答案与来源              |
+| `chat`             | 交互式问答 REPL，模型只加载一次                              |
+| `check`            | 检查索引产物与配置是否就绪                                   |
+
+查看帮助：
+
+```powershell
+uv run python cli.py --help
+uv run python cli.py query --help
 ```
 
 ## Build Retrieval Artifacts
@@ -101,101 +103,44 @@ $env:LLM_BASE_URL="https://api.deepseek.com"
 如果还没有索引文件，先准备原始文档并构建产物。
 
 1. 将原始文档放入 `data/`
-2. 执行切块：
+2. 切块：`uv run python cli.py parse`（默认输出 `artifacts/chunks/chunks.jsonl`）
+3. 构建索引：`uv run python cli.py index`，默认输出：
+   - `artifacts/indexes/docs.db`
+   - `artifacts/indexes/faiss.index`
+   - `artifacts/indexes/bm25.index`
+   - `artifacts/metadata/chunks.metadata.json`
+4. 检查就绪状态：`uv run python cli.py check`
+
+这些命令都会读取 `config.py` 中定义的默认路径，以及你在环境变量里覆盖的值。
+
+## Ask Questions
+
+单次问答：
 
 ```powershell
-uv run python parse_and_chunk.py
+uv run python cli.py query "公司2023年的净利润是多少？"
 ```
 
-默认输出：`artifacts/chunks/chunks.jsonl`
-
-3. 构建索引和数据库：
+交互式问答（模型只加载一次，适合连续提问）：
 
 ```powershell
-uv run python build_index.py
+uv run python cli.py chat
 ```
 
-默认输出：
+若未配置 `LLM_API_KEY`，`query` / `chat` 仍可运行，会降级为返回检索片段预览。
 
-- `artifacts/indexes/docs.db`
-- `artifacts/indexes/faiss.index`
-- `artifacts/indexes/bm25.index`
-- `artifacts/metadata/chunks.metadata.json`
+## Offline Evaluation
 
-4. 如需离线评测，执行：
+对测试集（默认 `test_100.xlsx`）批量检索并写出结果：
 
 ```powershell
-uv run python run_retrieval.py
+uv run python cli.py batch
 ```
 
 默认输出：`outputs/result.json`
 
-这些脚本都会读取 `config.py` 中定义的默认路径，以及你在环境变量里覆盖的值。
-
-## Run Backend
-
-```powershell
-uv run python api_server.py
-```
-
-服务默认监听 `http://localhost:8000`
-
-健康检查接口：
-
-- `GET /api/health`
-- `POST /api/chat`
-
-如果索引、数据库或 `LLM_API_KEY` 缺失，启动日志和健康检查接口都会给出明确提示。
-
-## Run Frontend
-
-开发模式：
-
-```powershell
-cd frontend
-npm run dev
-```
-
-访问 `http://localhost:5173`
-
-生产构建：
-
-```powershell
-cd frontend
-npm run build
-```
-
-构建产物会输出到根目录 `static/`，由 FastAPI 统一托管。
-
 ## Run Tests
-
-运行后端单测和 API 集成测试：
 
 ```powershell
 uv run python -m unittest discover -s tests -p "test_*.py"
 ```
-
-## Refactor Status
-
-已完成：
-
-- 配置集中管理
-- 硬编码密钥移除
-- CORS 白名单收紧
-- 启动检查与降级提示
-- 在线服务模块拆分
-- 离线脚本接入共享配置
-- chunk / SQLite / Faiss 的 ID 契约统一
-- 最小后端单测补齐
-- `/api/health` 与 `/api/chat` 集成测试补齐
-- 历史结果与备份文件迁移到专用目录
-- Python 依赖切换到 `uv`
-- pnpm 在 exFAT 上改为 `hoisted` linker
-
-下一阶段建议继续做：
-
-- 在联网环境下执行 `uv lock`
-- 运行前端构建与交互验证
-- 为前端补 API mock 和错误态测试
-- 评估是否需要真正的流式响应而不是前端模拟流
-- 清理根目录遗留的工具脚本并决定保留策略

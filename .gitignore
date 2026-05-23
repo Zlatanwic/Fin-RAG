@@ -36,11 +36,6 @@ data/*
 !data/.gitkeep
 tests/.tmp/
 
-# Frontend
-frontend/node_modules/
-frontend/dist/
-static/
-
 # OS / editor
 .DS_Store
 Thumbs.db

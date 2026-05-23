@@ -16,9 +16,6 @@ def _get_int(name: str, default: int) -> int:
 @dataclass(frozen=True)
 class Settings:
     hf_endpoint: str = os.getenv("HF_ENDPOINT", "https://hf-mirror.com")
-    api_host: str = os.getenv("API_HOST", "0.0.0.0")
-    api_port: int = _get_int("API_PORT", 8000)
-    static_dir: Path = Path(os.getenv("STATIC_DIR", "static"))
 
     data_dir: Path = Path(os.getenv("DATA_DIR", "data"))
     chunks_file: Path = Path(os.getenv("CHUNKS_FILE", "artifacts/chunks/chunks.jsonl"))
@@ -40,15 +37,6 @@ class Settings:
     chunk_size: int = _get_int("CHUNK_SIZE", 600)
     chunk_overlap: int = _get_int("CHUNK_OVERLAP", 150)
     embedding_batch_size: int = _get_int("EMBEDDING_BATCH_SIZE", 12)
-
-    cors_allow_origins: tuple[str, ...] = tuple(
-        origin.strip()
-        for origin in os.getenv(
-            "CORS_ALLOW_ORIGINS",
-            "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
-        ).split(",")
-        if origin.strip()
-    )
 
 
 settings = Settings()

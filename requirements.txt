@@ -29,5 +29,4 @@ faiss-cpu>=1.7.4        # 向量检索 (Windows/Docker最稳)
 
 # --- 5. 其他工具 ---
 modelscope              # 用于国内下载模型
-fastapi>=0.109.0        # 复赛API接口
-uvicorn>=0.27.0         # API服务器
+openai>=1.30.0          # LLM 生成（DeepSeek 等 OpenAI 兼容接口）
