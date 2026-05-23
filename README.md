@@ -1,82 +1,201 @@
-# Fin-Rag
+﻿# Fin-RAG
 
-## Brief intro
+一个基于 FastAPI + Vue 3 的金融问答 RAG 项目。当前版本已经完成前四批重构，并切换到 `uv` 作为 Python 依赖管理入口。
 
-本项目是一个基于 rag 技术的金融问答系统
+- LLM 密钥不再写死在源码里
+- 配置集中在 `config.py`
+- 在线服务拆成 `resources / retrieval / generation / storage`
+- 离线脚本与在线服务共享同一套路径和模型配置
+- `row_id / chunk_id / docs.db` 契约已统一
+- 增加了 `/api/health` 和 `/api/chat` 的集成测试
+- 历史产物已经迁移到 `artifacts/` 和 `outputs/`
+- Python 依赖现在以 `pyproject.toml` 为唯一来源，由 `uv` 管理
 
-![思考](./assets/1.png)
-![结果](./assets/2.png)
+## Project Layout
 
-## QuickStart
-
-**如果你想快速运行本项目，可以运行以下命令**
-
-```bash
-conda create -n finrag python=3.10
-conda activate finrag
-pip install -r requirements.txt
-python api_server.py
+```text
+E:/Fin-RAG
+|- api_server.py                  # FastAPI 薄入口
+|- config.py                      # 集中配置
+|- pyproject.toml                 # uv 依赖定义
+|- .python-version                # uv 默认 Python 版本
+|- app/
+|  |- index_contract.py           # chunk_id / row_id 元数据契约
+|  |- resources.py                # 模型与索引生命周期
+|  |- retrieval.py                # 混合检索与重排
+|  |- generation.py               # LLM 生成与降级逻辑
+|  |- storage.py                  # SQLite 契约与读取
+|  |- schemas.py                  # API 数据模型
+|- parse_and_chunk.py             # 文档解析与切块
+|- build_index.py                 # 构建 BM25 / Faiss 索引并重建 docs.db
+|- run_retrieval.py               # 离线检索脚本
+|- tests/                         # 单测与集成测试
+|- artifacts/
+|  |- chunks/                     # chunks.jsonl
+|  |- indexes/                    # docs.db / faiss.index / bm25.index
+|  |- metadata/                   # metadata 文件
+|  |- legacy/                     # 历史备份产物
+|- outputs/                       # 离线结果文件
+|- frontend/                      # Vue 3 前端
+|  |- .npmrc                      # pnpm 在 exFAT 上使用 hoisted linker
+|- assets/                        # README 配图等静态素材
+|- static/                        # 前端构建产物（运行时生成）
 ```
 
-若成功，可以打开 localhost:8000 查看前端
+## Requirements
 
-### 开发模式（推荐）
+- `uv`
+- Node.js 18+
+- 可访问模型下载源，或提前把模型缓存到本地
 
-1. 先启动后端：
+## Environment Setup
 
-```bash
-python api_server.py
+本地 CPU 默认环境：
+
+```powershell
+uv sync
 ```
 
-2. 再启动前端（自带 `/api` 代理到 `http://localhost:8000`）：
+云端 / GPU 扩展环境：
 
-```bash
+```powershell
+uv sync --group yun --no-default-groups
+```
+
+说明：
+
+- 默认 `uv sync` 会安装 `cpu` 依赖组，其中包含 `faiss-cpu`
+- `yun` 组用于云端或 GPU 场景，包含 `faiss-gpu`、`paddleocr`、`paddlepaddle-gpu` 等附加依赖
+- `requirements.txt` 和 `requirements-yun.txt` 现在仅作为历史参考，`pyproject.toml` 才是依赖来源
+
+安装前端依赖：
+
+```powershell
 cd frontend
 npm install
+```
+
+如果你使用 `pnpm`，仓库已经在 `frontend/.npmrc` 中设置了：
+
+```ini
+node-linker=hoisted
+```
+
+这样在 `E:` 盘这类 `exFAT` 文件系统上不会因为 symlink 不受支持而安装失败。
+
+复制环境变量模板并按需设置：
+
+```powershell
+Copy-Item .env.example .env.local
+```
+
+当前项目没有自动加载 `.env.local`，请在启动前手动设置关键环境变量，例如：
+
+```powershell
+$env:LLM_API_KEY="your-api-key"
+$env:LLM_BASE_URL="https://api.deepseek.com"
+```
+
+## Build Retrieval Artifacts
+
+如果还没有索引文件，先准备原始文档并构建产物。
+
+1. 将原始文档放入 `data/`
+2. 执行切块：
+
+```powershell
+uv run python parse_and_chunk.py
+```
+
+默认输出：`artifacts/chunks/chunks.jsonl`
+
+3. 构建索引和数据库：
+
+```powershell
+uv run python build_index.py
+```
+
+默认输出：
+
+- `artifacts/indexes/docs.db`
+- `artifacts/indexes/faiss.index`
+- `artifacts/indexes/bm25.index`
+- `artifacts/metadata/chunks.metadata.json`
+
+4. 如需离线评测，执行：
+
+```powershell
+uv run python run_retrieval.py
+```
+
+默认输出：`outputs/result.json`
+
+这些脚本都会读取 `config.py` 中定义的默认路径，以及你在环境变量里覆盖的值。
+
+## Run Backend
+
+```powershell
+uv run python api_server.py
+```
+
+服务默认监听 `http://localhost:8000`
+
+健康检查接口：
+
+- `GET /api/health`
+- `POST /api/chat`
+
+如果索引、数据库或 `LLM_API_KEY` 缺失，启动日志和健康检查接口都会给出明确提示。
+
+## Run Frontend
+
+开发模式：
+
+```powershell
+cd frontend
 npm run dev
 ```
 
-访问 `http://localhost:5173`。
+访问 `http://localhost:5173`
 
-### 生产模式（构建到后端 static/）
+生产构建：
 
-执行构建会把产物输出到后端的 `static/` 目录（见 `frontend/vite.config.ts`），然后继续用 FastAPI 统一对外服务：
-
-```bash
+```powershell
 cd frontend
-npm install
 npm run build
 ```
 
-之后访问 `http://localhost:8000`（由 `api_server.py` 挂载 `static/`）。
+构建产物会输出到根目录 `static/`，由 FastAPI 统一托管。
 
-## Dev
+## Run Tests
 
-如果你想基于本项目继续开发，parse_and_chunk.py,build_index.py,run_retrieval.py 三步走是核心的训练过程，可以进行后续的优化，也可以重新生成 db 文件以及索引文件
+运行后端单测和 API 集成测试：
 
-## Tech Stack
+```powershell
+uv run python -m unittest discover -s tests -p "test_*.py"
+```
 
-### Backend
+## Refactor Status
 
-- 核心框架：使用了 python+faskapi 框架
-- 服务器: Uvicorn (ASGI 服务器)
-- 数据处理: 使用 pdfplumber, python-docx, python-pptx, openpyxl 用于解析 PDF, Word, PPT, Excel 等多种格式的文档。使用 jieba 作为中文分词工具，用于 BM25 检索。
-- ai 检索模型构建：
-  - 深度学习框架: PyTorch, Transformers
-  - Embedding 模型: BAAI/bge-m3 (通过 FlagEmbedding 调用)，用于将文本转化为向量。
-  - 重排序模型 (Reranker): BAAI/bge-reranker-v2-m3，用于对检索结果进行精细排序。
-  - 向量检索: FAISS (Facebook AI Similarity Search)，用于高效的向量相似度搜索。
-  - 关键词检索: Rank_BM25，用于传统的稀疏检索（关键词匹配）。
-- 最后引入了 LLM 大模型对 RAG 的回答做润色，提升可读性和通顺性
+已完成：
 
-### Frontend
+- 配置集中管理
+- 硬编码密钥移除
+- CORS 白名单收紧
+- 启动检查与降级提示
+- 在线服务模块拆分
+- 离线脚本接入共享配置
+- chunk / SQLite / Faiss 的 ID 契约统一
+- 最小后端单测补齐
+- `/api/health` 与 `/api/chat` 集成测试补齐
+- 历史结果与备份文件迁移到专用目录
+- Python 依赖切换到 `uv`
+- pnpm 在 exFAT 上改为 `hoisted` linker
 
-使用 vue3 组合式 api，并
-通过 `markstream-vue` **流式渲染 Markdown** 来模拟 AI 生成效果；UI 主按钮示例使用了 `vue-bits`（如 `GradientButton`）。
-也引入了 tailwindcss 来美化 ui
+下一阶段建议继续做：
 
-### 后续优化
-
-- 使用更多的金融数据训练模型
-- 使用性能更好的 ocr，分词器等等工具完善索引
-- 等等...
+- 在联网环境下执行 `uv lock`
+- 运行前端构建与交互验证
+- 为前端补 API mock 和错误态测试
+- 评估是否需要真正的流式响应而不是前端模拟流
+- 清理根目录遗留的工具脚本并决定保留策略

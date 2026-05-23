@@ -1,6 +1,7 @@
-export type ChatRole = 'user' | 'assistant'
+﻿export type ChatRole = 'user' | 'assistant'
 
 export type Source = {
+  chunk_id: string
   doc_name: string
   text: string
   score: number
@@ -13,5 +14,3 @@ export type ChatMessage = {
   sources?: Source[]
   streaming?: boolean
 }
-
-
