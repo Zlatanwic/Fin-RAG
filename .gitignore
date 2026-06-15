@@ -1,9 +1,43 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+.env
+.env.local
+
+# Build and logs
+*.log
+*.tmp
+*.bak
+
+# Generated retrieval artifacts
+artifacts/
+outputs/
+data/processed/
 bm25.index
-chunks.jsonl
 docs.db
 faiss.index
 metadata.json
+chunks.jsonl
+result.json
+resultbackup.json
+chunksbackup.jsonl
+*.zip
+73.json
+74.json
+
+# Local datasets and test files
 test_100.xlsx
-data
-frontend/node_modules
-static
+test_100.csv
+data/*
+!data/.gitkeep
+tests/.tmp/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
